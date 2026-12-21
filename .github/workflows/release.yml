@@ -1,19 +1,106 @@
 name: Release
 
+# Publishes to npm. Two ways in:
+# - pushing a vX.Y.Z tag by hand publishes that tag;
+# - a manual run, or the Monday dependabot-make-release.yml via
+#   `gh workflow run`, works out the next version from the latest tag and
+#   version_bump, tags main and publishes that.
+# The tag job pushes with github.token, which starts no workflows, so a
+# dispatched release doesn't also trigger the tag-push run.
 on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version_bump:
+        description: "Version bump type"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 jobs:
-  publish:
+  tag:
+    if: github.event_name == 'workflow_dispatch'
+    # Two dispatched releases at once would compute the same next tag.
+    concurrency:
+      group: release-tag
+      cancel-in-progress: false
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      next_version: ${{ steps.next_version.outputs.next_version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Calculate next version
+        id: next_version
+        env:
+          VERSION_BUMP: ${{ inputs.version_bump }}
+        run: |
+          set -euo pipefail
+          LATEST_TAG=$(git tag -l "v*.*.*" | sort -V | tail -n 1)
+          LATEST_TAG=${LATEST_TAG:-v0.0.0}
+          echo "Latest tag: $LATEST_TAG"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST_TAG#v}"
+          case "$VERSION_BUMP" in
+            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+            patch) PATCH=$((PATCH + 1)) ;;
+            *) echo "::error::Invalid version_bump value: $VERSION_BUMP"; exit 1 ;;
+          esac
+          NEXT_VERSION="v${MAJOR}.${MINOR}.${PATCH}"
+          echo "Next version: $NEXT_VERSION"
+          echo "next_version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Create and push tag
+        env:
+          NEXT_VERSION: ${{ steps.next_version.outputs.next_version }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/$NEXT_VERSION" > /dev/null; then
+            echo "::error::Tag $NEXT_VERSION already exists on the remote. If its publish failed, re-run the tag-push run for it or delete the tag and run this again."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEXT_VERSION" -m "Release $NEXT_VERSION"
+          git push origin "$NEXT_VERSION"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEXT_VERSION: ${{ steps.next_version.outputs.next_version }}
+        run: gh release create "$NEXT_VERSION" --verify-tag --generate-notes --title "$NEXT_VERSION"
+
+  publish:
+    needs: tag
+    # Runs after the tag job on a manual run, and on its own (tag skipped) for
+    # a pushed tag.
+    if: ${{ !cancelled() && (needs.tag.result == 'success' || (github.event_name == 'push' && needs.tag.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ needs.tag.outputs.next_version || github.ref_name }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - uses: actions/setup-node@v7
         with:
@@ -26,12 +113,12 @@ jobs:
       - run: npm test
 
       - name: Set package version from tag
-        run: npm version --no-git-tag-version --allow-same-version "${GITHUB_REF_NAME#v}"
+        run: npm version --no-git-tag-version --allow-same-version "${RELEASE_TAG#v}"
 
       - run: npm publish --access public
 
       - name: Move the major version tag (e.g. v1) to this release
         run: |
-          major_tag="${GITHUB_REF_NAME%%.*}"
-          git tag -f "$major_tag" "$GITHUB_REF_NAME"
+          major_tag="${RELEASE_TAG%%.*}"
+          git tag -f "$major_tag" "$RELEASE_TAG"
           git push origin "$major_tag" --force
